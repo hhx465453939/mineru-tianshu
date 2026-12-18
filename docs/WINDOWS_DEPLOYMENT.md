@@ -555,30 +555,40 @@ npm run build
 
 **安装命令里不会下载模型**：`uv pip install` / `python -m pip install` 只安装 Python 包，**模型权重在首次使用对应功能时自动下载**。
 
-| 功能 / 引擎 | 何时下载 | 默认缓存位置（本机） |
-|-------------|----------|------------------------|
-| **MinerU（PDF 解析）** | 首次用 pipeline 解析 PDF 时 | `%USERPROFILE%\.cache\huggingface\hub\` 或 `%USERPROFILE%\.cache\modelscope\`（由环境变量 `MODEL_DOWNLOAD_SOURCE` / `MINERU_MODEL_SOURCE` 决定） |
-| **PaddleOCR-VL** | 首次用 paddleocr-vl 引擎时 | `%USERPROFILE%\.paddleocr\models\`（约 2GB，由 PaddleOCR 自动管理） |
-| **SenseVoice（音频）** | 首次提交音频转写任务时 | 项目目录下 `models\sensevoice\`（如 `E:\development\mineru-tianshu\models\sensevoice`）或 ModelScope 缓存 |
-| **水印检测（YOLO11）** | 首次使用水印去除时 | 默认项目目录下 `models\watermark_models\`（可通过环境变量 `TIANSHU_WATERMARK_CACHE_DIR` 或 `TIANSHU_MODEL_CACHE_DIR` 修改） |
+> 本机 Windows 源码部署请使用 `backend\.venv` 虚拟环境（不是项目根目录的 `.venv`）。
+> 运行 `backend\start_all.py` 后，`utils/model_cache.py` 会在导入任何三方库之前把所有模型缓存统一重定向到项目内 `models-offline`（可用 `OFFLINE_MODELS_PATH` 覆盖），不再写入 C 盘 `~/.cache`。
 
-- 首次使用某功能时请保持网络畅通；国内建议在 `.env` 中设置 `MODEL_DOWNLOAD_SOURCE=modelscope` 或 `HF_ENDPOINT=https://hf-mirror.com` 以加速。
-- 如需将所有模型下载缓存从系统盘迁移到项目目录，可在 `.env` 中增加例如：  
-  `HF_HOME=E:\development\mineru-tianshu\models-cache\huggingface`、`MODELSCOPE_CACHE=E:\development\mineru-tianshu\models-cache\modelscope`、`PADDLEOCR_HOME=E:\development\mineru-tianshu\models-cache\paddleocr`；  
-  推荐把 `E:\development\mineru-tianshu\models-cache\` 放在非 C 盘，以便统一管理与备份。
-- **可选预下载**：两种写法都可以：  
-  1) 在项目根目录执行 `python backend/download_models.py --output ./models-offline`  
-  2) 先进入 backend 目录再执行 `python download_models.py --output ../models-offline`  
-  可提前下载 MinerU、SenseVoice 等模型到指定目录，供离线或加速首次使用；详见 `backend/download_models.py` 帮助。
-- **前端展示**：登录后仪表盘会显示「模型状态」卡片与「首次使用提示」横幅（有模型未缓存时），提示首次使用将自动下载及预下载方式。
+| 功能 / 引擎 | 预下载 key / 源 | 统一缓存位置（项目内，默认） |
+|-------------|----------------|------------------------------|
+| **MinerU Pipeline（PDF/图片）** | `mineru_pipeline`；ModelScope（HF 等价仓库可回退） | `models-offline\PDF-Extract-Kit-1.0\` |
+| **MinerU VLM / Hybrid（1.2B）** | `mineru_vlm`；ModelScope / HF | `models-offline\MinerU2.5-2509-1.2B\` |
+| **PaddleOCR-VL-1.5（OCR）** | `paddleocr_vl_1_5`；ModelScope / HuggingFace / HF-Mirror（按测速自动选择） | `models-offline\paddlex_cache\official_models\PaddleOCR-VL-1.5-0.9B\` |
+| **PaddleX 其他 OCR/版面模型** | 运行时自动下载（`auto_download`） | `models-offline\paddlex_cache\official_models\` |
+| **SenseVoice（音频）** | `sensevoice`；ModelScope / HF 回退 | `models-offline\sensevoice\iic\SenseVoiceSmall\` |
+| **Paraformer（说话人分离）** | `paraformer`；ModelScope | `models-offline\paraformer\iic\...` |
+| **水印检测（YOLO11）** | `yolo11`；HuggingFace / HF-Mirror | `models-offline\watermark_models\best.pt` |
+| **ModelScope / HF SDK 缓存** | 运行时按需下载 | `models-offline\modelscope\` / `models-offline\huggingface\` |
+| **Torch 预训练权重缓存** | - | `models-offline\torch\` |
+
+- **自动测速选源**（`MODEL_DOWNLOAD_SOURCE=auto`，默认）：下载前并行探测 ModelScope、HuggingFace 官方（`https://huggingface.co`）、HF-Mirror（`https://hf-mirror.com`）的连通性与延迟，自动选择最快可达源；HF 类模型始终从官方与镜像中选延迟更低的 endpoint。探测使用真实模型仓库的小文件路径；对同时存在于 ModelScope 的模型在 auto 下优先走 ModelScope；下载时自动设置 `HF_HUB_DISABLE_XET=1`（HF-Mirror 不支持 Xet 协议，直连 Xet 在国内也易卡住）。可显式设为 `modelscope` / `huggingface` / `hf-mirror`。`HF_ENDPOINT` 由运行时在 SDK 导入前自动生效，无需手工修改。
+- **预下载命令**（在**项目根目录**执行，复制即用）：
+  - PowerShell：`.\backend\.venv\Scripts\python.exe backend\download_models.py --output .\models-offline`
+  - 仅下载指定模型：`.\backend\.venv\Scripts\python.exe backend\download_models.py --models mineru_pipeline,mineru_vlm,sensevoice --output .\models-offline`
+  - 只测速不下载：`.\backend\.venv\Scripts\python.exe backend\download_models.py --probe-only`
+  - 指定源：追加 `--source auto|modelscope|huggingface|hf-mirror`
+  - 脚本会生成 `models-offline\mineru.json`（本地绝对路径，MinerU 3.0 格式）与 `manifest.json`；本地模型齐全时后端以 `MINERU_MODEL_SOURCE=local` 直接加载，无需重复下载。
+- **MinerU 版本**：当前代码与 `backend\requirements.txt` 要求 **MinerU 3.0.9**（`mineru[all]==3.0.9`，含 `.docx` 原生解析、vlm/hybrid 引擎）。若虚拟环境仍是旧版 2.6.2，`.docx` 会报 `PDFium: Data format error`，请用 `uv pip install -r backend\requirements.txt` 对齐。
+- **LibreOffice（可选）**：`.docx` 可直接由 MinerU 3.x 原生解析，无需 LibreOffice；旧版 `.doc/.xls/.ppt` 以及 `convert_office_to_pdf=true` 需要系统安装 LibreOffice（Windows 下自动查找 `soffice.exe` 或 PATH 中的 `libreoffice/soffice`）。
+- **前端展示**：登录后仪表盘「模型状态」卡片展示逐模型就绪状态、当前下载源与各候选源延迟，管理员可选择预下载源（自动 / ModelScope / HuggingFace / HF-Mirror）、重新测速并查看下载日志。
 
 ### 10. 方式三的已知限制与建议
 
 | 项目 | 说明 |
 |------|------|
-| **PaddleOCR-VL** | 官方建议 Windows 用户使用 WSL 或 Docker。在纯 Windows 上可能安装失败或运行异常；若安装失败，可仅使用 **pipeline（MinerU）** 与 **markitdown** 等引擎。 |
-| **FunASR / SenseVoice** | 部分依赖可能涉及 Linux 库，若报错可暂时跳过音频相关功能，或改用 Docker/WSL2。 |
-| **首次运行** | MinerU、PaddleOCR 等会下载模型，可能较慢，请保持网络畅通。 |
+| **PaddleOCR-VL** | 官方建议 Windows 用户使用 WSL 或 Docker。纯 Windows 需 `paddlepaddle-gpu` + `paddleocr`；模型缓存已统一到 `models-offline\paddlex_cache`。 |
+| **FunASR / SenseVoice** | 模型缓存已统一到 `models-offline\sensevoice` / `models-offline\modelscope`；若依赖报错可暂时跳过音频相关功能，或改用 Docker/WSL2。 |
+| **旧版 Office / LibreOffice** | 未安装 LibreOffice 时 `.doc/.xls/.ppt` 无法转换；`.docx` 走 MinerU 原生解析不受影响。引擎信息面板会如实提示该依赖缺失。 |
+| **首次运行** | 未预下载的模型首次使用时会自动下载到项目内 `models-offline`；推荐先执行第 9 节预下载命令。 |
 
 若需 **109+ 语言 PaddleOCR-VL** 或 **音频转写** 等完整功能，建议使用 **方式一（Docker）** 或 **方式二（WSL2）**。
 

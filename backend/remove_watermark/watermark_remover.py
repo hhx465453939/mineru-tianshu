@@ -90,14 +90,41 @@ class WatermarkRemover:
 
         model_file = cache_dir / "yolo11x_watermark.pt"
 
-        if model_file.exists():
+        if model_file.exists() and model_file.stat().st_size > 0:
             return str(model_file)
+
+        # 复用 download_models.py 预下载的 best.pt 或既有 HF 缓存（避免重复下载）
+        candidate_files = [cache_dir / "best.pt"]
+        try:
+            candidate_files.extend(
+                p for p in cache_dir.rglob("best.pt") if p not in candidate_files
+            )
+        except OSError as exc:
+            logger.debug(f"忽略非致命异常: {exc}")
+        for candidate in candidate_files:
+            if candidate.exists() and candidate.stat().st_size > 0:
+                import shutil
+
+                shutil.copy2(candidate, model_file)
+                logger.info(f"✅ Reusing pre-downloaded watermark model: {candidate}")
+                return str(model_file)
 
         logger.info("📥 Downloading model from HuggingFace...")
         logger.info(f"   Repository: {self.model_path}")
 
+        endpoint = os.getenv("HF_ENDPOINT", "https://hf-mirror.com")
         try:
-            downloaded_path = hf_hub_download(repo_id=self.model_path, filename="best.pt", cache_dir=str(cache_dir))
+            try:
+                downloaded_path = hf_hub_download(
+                    repo_id=self.model_path,
+                    filename="best.pt",
+                    cache_dir=str(cache_dir),
+                    endpoint=endpoint,
+                )
+            except TypeError:
+                downloaded_path = hf_hub_download(
+                    repo_id=self.model_path, filename="best.pt", cache_dir=str(cache_dir)
+                )
 
             import shutil
 

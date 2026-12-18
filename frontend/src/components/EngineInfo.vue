@@ -125,8 +125,16 @@
                   class="flex items-center justify-between py-1.5 px-3 bg-gray-50 rounded-lg"
                 >
                   <div class="flex items-center gap-2 min-w-0">
-                    <span class="w-1.5 h-1.5 rounded-full bg-green-400 flex-shrink-0"></span>
+                    <span
+                      class="w-1.5 h-1.5 rounded-full flex-shrink-0"
+                      :class="engine.available === false ? 'bg-amber-400' : 'bg-green-400'"
+                    ></span>
                     <span class="text-xs text-gray-800 truncate">{{ engine.display_name }}</span>
+                    <span
+                      v-if="engine.available === false"
+                      class="text-[11px] text-amber-600 truncate max-w-[240px]"
+                      :title="engine.unavailable_reason || ''"
+                    >{{ engine.unavailable_reason || '不可用' }}</span>
                   </div>
                   <span
                     v-if="engine.version && engine.version !== 'N/A'"

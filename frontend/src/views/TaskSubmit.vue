@@ -585,12 +585,14 @@ async function loadEngineAvailability() {
   try {
     const res = await getEnginesInfo()
     const map: Record<string, EngineAvailability> = {}
-    for (const item of res.engines?.document ?? []) {
-      if (item?.name) {
-        map[item.name] = {
-          available: item.available !== false,
-          effective_backend: item.effective_backend,
-          unavailable_reason: item.unavailable_reason ?? null,
+    for (const group of [res.engines?.document, res.engines?.ocr, res.engines?.audio, res.engines?.video]) {
+      for (const item of group ?? []) {
+        if (item?.name) {
+          map[item.name] = {
+            available: item.available !== false,
+            effective_backend: item.effective_backend,
+            unavailable_reason: item.unavailable_reason ?? null,
+          }
         }
       }
     }

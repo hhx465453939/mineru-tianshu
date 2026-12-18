@@ -58,32 +58,18 @@ class TianshuLauncher:
         # 1. 检查 PaddleOCR-VL 模型
         def check_paddleocr_vl():
             try:
-                from paddleocr_vl import PaddleOCRVLEngine
+                from utils.model_cache import get_active_cache_dirs
 
+                cache_dirs = get_active_cache_dirs()
+                model_cache_dir = cache_dirs["paddlex_official_models"]
                 logger.info("🔍 Checking PaddleOCR-VL...")
-                logger.info("   Note: PaddleOCR-VL models are auto-managed by PaddleOCR")
-                logger.info("   Cache location: ~/.paddleocr/models/")
-                logger.info("   Model will be auto-downloaded on first use (~2GB)")
+                logger.info("   Note: PaddleOCR-VL models are managed by PaddleX")
+                logger.info(f"   Cache location: {model_cache_dir}")
 
-                # 检查 home 目录的模型缓存
-                home_dir = Path.home()
-                model_cache_dir = home_dir / ".paddleocr" / "models"
-
-                if model_cache_dir.exists():
+                if model_cache_dir.exists() and any(model_cache_dir.iterdir()):
                     logger.info(f"✅ PaddleOCR model cache found at: {model_cache_dir}")
                 else:
-                    logger.info("ℹ️  PaddleOCR model cache not found, will be created on first use")
-
-                # 简单初始化引擎（不触发下载）
-                try:
-                    PaddleOCRVLEngine()
-                    logger.info("✅ PaddleOCR-VL engine initialized successfully")
-                except Exception as e:
-                    logger.warning(f"⚠️  PaddleOCR-VL initialization failed: {e}")
-                    logger.info("   This is normal if GPU is not available or dependencies are missing")
-
-            except ImportError:
-                logger.debug("PaddleOCR-VL not installed, skipping check")
+                    logger.info("ℹ️  PaddleOCR model cache not found, will be auto-downloaded on first use")
             except Exception as e:
                 logger.debug(f"PaddleOCR-VL check skipped: {e}")
 
@@ -298,12 +284,39 @@ def main():
         logger.error("Please create a .env file in the backend directory or project root (copy from .env.example).")
         sys.exit(1)
 
-    # 【模型缓存重定向】把 ModelScope/HF 缓存统一到项目内 models-offline（避免写入 C 盘 ~/.cache）
+    # 【模型缓存重定向】把 ModelScope/HF/PaddleX 缓存统一到项目内 models-offline（避免写入 C 盘 ~/.cache）
     # 必须在启动子进程前设置，使其通过 os.environ.copy() 传递给 api/worker/scheduler/mcp 全部子进程
-    from utils.model_cache import configure_model_cache_env
+    from utils.model_cache import (
+        configure_model_cache_env,
+        get_mineru_config_path,
+        get_models_offline_root,
+        is_local_mineru_ready,
+    )
+    from utils.model_source import apply_download_source, normalize_source, resolve_download_source
 
     configure_model_cache_env(project_root)
-    logger.info(f"📦 模型缓存已重定向到项目内: {project_root / 'models-offline'}")
+    logger.info(f"📦 模型缓存已重定向到项目内: {get_models_offline_root(project_root)}")
+
+    source_pref = os.getenv("MODEL_DOWNLOAD_SOURCE", "auto")
+    try:
+        source_pref = normalize_source(source_pref)
+    except ValueError as exc:
+        logger.warning(f"⚠️  {exc}，回退 auto")
+        source_pref = "auto"
+    source_decision = resolve_download_source(source_pref, timeout=2.0, always_probe=False)
+    applied_env = apply_download_source(source_decision)
+    logger.info(
+        f"🌐 模型下载源: {source_decision['selected_label']} "
+        f"(MINERU_MODEL_SOURCE={applied_env['MINERU_MODEL_SOURCE']}, HF_ENDPOINT={applied_env['HF_ENDPOINT']}) - "
+        f"{source_decision['reason']}"
+    )
+
+    if is_local_mineru_ready(project_root):
+        os.environ["MINERU_MODEL_SOURCE"] = "local"
+        os.environ["MINERU_TOOLS_CONFIG_JSON"] = str(get_mineru_config_path(project_root))
+        logger.info(f"📦 MinerU 本地模型模式: {get_mineru_config_path(project_root)}")
+    else:
+        logger.info("📦 MinerU 本地模型未就绪，将按需从远端源下载到项目内 models-offline")
 
     parser = argparse.ArgumentParser(
         description="MinerU Tianshu - 统一启动脚本",

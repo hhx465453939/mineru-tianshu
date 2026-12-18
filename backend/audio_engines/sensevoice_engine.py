@@ -21,10 +21,23 @@ SenseVoice 语音识别引擎
 """
 
 import json
+import sys
 from pathlib import Path
 from typing import Dict, Any, List, Optional
 from threading import Lock
 from loguru import logger
+
+# 统一模型缓存到项目内 models-offline（在 funasr / modelscope 导入前生效）
+try:
+    _backend_dir = str(Path(__file__).resolve().parent.parent)
+    if _backend_dir not in sys.path:
+        sys.path.insert(0, _backend_dir)
+    from utils.model_cache import configure_model_cache_env, get_models_offline_root
+
+    configure_model_cache_env()
+except Exception as _cache_exc:  # pragma: no cover - 极端环境下不阻断模块导入
+    logger.warning(f"⚠️ Failed to configure model cache env: {_cache_exc}")
+    get_models_offline_root = None
 
 
 class SenseVoiceEngine:
@@ -85,10 +98,13 @@ class SenseVoiceEngine:
             if enable_speaker_diarization:
                 logger.info("⚠️  说话人分离需要时间戳支持，将在首次使用时加载 Paraformer 模型")
 
-            # 默认缓存目录：项目根目录/models/sensevoice
+            # 默认缓存目录：项目内 models-offline/sensevoice（与预下载脚本一致）
             if cache_dir is None:
-                project_root = Path(__file__).parent.parent.parent
-                self.cache_dir = str(project_root / "models" / "sensevoice")
+                if get_models_offline_root is not None:
+                    self.cache_dir = str(get_models_offline_root() / "sensevoice")
+                else:
+                    project_root = Path(__file__).parent.parent.parent
+                    self.cache_dir = str(project_root / "models-offline" / "sensevoice")
             else:
                 self.cache_dir = cache_dir
 
@@ -118,6 +134,19 @@ class SenseVoiceEngine:
                 f"   Speaker Diarization: {'✅ Enabled (FunASR Native)' if enable_speaker_diarization else '❌ Disabled'}"
             )
 
+    def _resolve_local_model(self, relative_path: str, default_model: str) -> str:
+        """优先复用 models-offline 内预下载的本地模型目录，不存在则回退 ModelScope ID。"""
+        if get_models_offline_root is None:
+            return default_model
+        try:
+            candidate = get_models_offline_root() / relative_path
+            if candidate.exists() and any(candidate.iterdir()):
+                logger.info(f"📂 Using pre-downloaded local model: {candidate}")
+                return str(candidate)
+        except Exception as exc:
+            logger.debug(f"Local model lookup warning: {exc}")
+        return default_model
+
     def _load_model(self, enable_sd: bool = False):
         """
         延迟加载模型（根据需求加载 SenseVoice 或 Paraformer）
@@ -141,10 +170,14 @@ class SenseVoiceEngine:
                         logger.info("=" * 60)
                         logger.info("🤖 Loading Paraformer + CAM++ + Punc models...")
 
+                        paraformer_model = self._resolve_local_model(
+                            "paraformer/iic/speech_seaco_paraformer_large_asr_nat-zh-cn-16k-common-vocab8404-pytorch",
+                            "iic/speech_seaco_paraformer_large_asr_nat-zh-cn-16k-common-vocab8404-pytorch",
+                        )
                         # 使用 Paraformer 模型（支持时间戳和说话人分离）
                         # 参考：https://github.com/lukeewin/AudioSeparationGUI
                         self._paraformer_model = AutoModel(
-                            model="iic/speech_seaco_paraformer_large_asr_nat-zh-cn-16k-common-vocab8404-pytorch",
+                            model=paraformer_model,
                             vad_model="fsmn-vad",
                             vad_kwargs={"max_single_segment_time": 30000},
                             punc_model="ct-punc",  # 标点模型（说话人分离必需）
@@ -172,8 +205,11 @@ class SenseVoiceEngine:
                         logger.info("=" * 60)
                         logger.info(f"🤖 Loading model from: {self.model_dir}")
 
+                        sensevoice_model = self._resolve_local_model(
+                            "sensevoice/iic/SenseVoiceSmall", self.model_dir
+                        )
                         self._sensevoice_model = AutoModel(
-                            model=self.model_dir,
+                            model=sensevoice_model,
                             trust_remote_code=True,
                             remote_code="./model.py",
                             vad_model="fsmn-vad",

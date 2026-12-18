@@ -13,6 +13,7 @@ PaddleOCR-VL 解析引擎 (PaddleX v3 Local Wrapper)
 import os
 import gc
 import json
+import sys
 import time
 import traceback
 import threading
@@ -24,6 +25,16 @@ from loguru import logger
 # ==============================================================================
 # 🚨 全局环境配置 (必须在导入 paddlex 之前设置)
 # ==============================================================================
+# 0. 统一模型缓存到项目内 models-offline（PaddleX 3.4 读取 PADDLE_PDX_CACHE_HOME）
+try:
+    _backend_dir = str(Path(__file__).resolve().parent.parent)
+    if _backend_dir not in sys.path:
+        sys.path.insert(0, _backend_dir)
+    from utils.model_cache import configure_model_cache_env
+
+    configure_model_cache_env()
+except Exception as _cache_exc:  # 路径异常时不应阻断引擎导入
+    logger.warning(f"⚠️ Failed to configure model cache env: {_cache_exc}")
 # 1. 限制 PaddleX 内部推理并发数为 1，防止高并发请求导致显存溢出或底层 C++ 竞态冲突
 os.environ["PADDLEX_INFERENCE_PARALLEL_WORKER_NUM"] = "1"
 # 2. 禁用模型源检查，加快启动速度 (内网/无网环境必备)
@@ -75,6 +86,7 @@ class PaddleOCRVLEngine:
             self.device = device
             self.model_name = model_name
             self.gpu_id = 0
+            self.use_gpu = "cuda" in str(device).lower() or "gpu" in str(device).lower()
 
             # 解析 GPU ID
             if "cuda" in device.lower():
@@ -109,15 +121,18 @@ class PaddleOCRVLEngine:
         if not PADDLE_AVAILABLE:
             raise ImportError("PaddlePaddle environment is missing.")
 
-        if not paddle.device.is_compiled_with_cuda():
+        if self.use_gpu and not paddle.device.is_compiled_with_cuda():
             logger.error("❌ PaddlePaddle is installed but NOT compiled with CUDA.")
-            raise RuntimeError("PaddlePaddle CUDA version required.")
+            raise RuntimeError("PaddlePaddle CUDA version required when device is cuda/gpu.")
 
-        try:
-            gpu_name = paddle.device.cuda.get_device_name(self.gpu_id)
-            logger.info(f"✅ GPU Detected: {gpu_name}")
-        except Exception:
-            pass
+        if self.use_gpu:
+            try:
+                gpu_name = paddle.device.cuda.get_device_name(self.gpu_id)
+                logger.info(f"✅ GPU Detected: {gpu_name}")
+            except Exception as exc:
+                logger.debug(f"忽略非致命异常: {exc}")
+        else:
+            logger.info("🖥️  PaddleOCR-VL running on CPU device")
 
     def _auto_sleep_monitor(self):
         """
@@ -151,26 +166,46 @@ class PaddleOCRVLEngine:
             start_time = time.time()
 
             # 设置设备
-            paddle.set_device(f"gpu:{self.gpu_id}")
+            device_arg = f"gpu:{self.gpu_id}" if self.use_gpu else "cpu"
+            paddle.set_device(device_arg)
 
-            # 确定模型路径 (优先使用 PADDLEX_HOME 缓存)
-            pdx_home = os.environ.get("PADDLEX_HOME", "/root/.paddlex")
-            local_cache_path = Path(pdx_home) / "official_models" / self.model_name
+            # 确定本地模型目录（PaddleX 3.4 读取 PADDLE_PDX_CACHE_HOME，统一到项目内 models-offline/paddlex_cache）
+            pdx_home = Path(
+                os.environ.get("PADDLE_PDX_CACHE_HOME")
+                or (Path(__file__).resolve().parent.parent.parent / "models-offline" / "paddlex_cache")
+            )
+            # pipeline 名 ↔ 实际模型目录名映射（PaddleOCR-VL-1.5 的模型目录为 PaddleOCR-VL-1.5-0.9B）
+            model_name_map = {
+                "PaddleOCR-VL-1.5": ["PaddleOCR-VL-1.5-0.9B"],
+                "PaddleOCR-VL-1.5-0.9B": ["PaddleOCR-VL-1.5-0.9B"],
+                "PaddleOCR-VL": ["PaddleOCR-VL-0.9B"],
+                "PaddleOCR-VL-0.9B": ["PaddleOCR-VL-0.9B"],
+            }
+            pipeline_name_map = {
+                "PaddleOCR-VL-1.5-0.9B": "PaddleOCR-VL-1.5",
+                "PaddleOCR-VL-0.9B": "PaddleOCR-VL",
+            }
+            candidate_dirs = [pdx_home / "official_models" / name for name in model_name_map.get(self.model_name, [self.model_name])]
+            pipeline_source = pipeline_name_map.get(self.model_name, self.model_name)
 
-            pipeline_source = self.model_name
-
-            # 如果本地存在模型文件，优先使用本地路径
-            if local_cache_path.exists() and any(local_cache_path.iterdir()):
-                logger.info(f"📂 Found local model cache: {local_cache_path}")
-                pipeline_source = str(local_cache_path)
+            local_model_dir = next(
+                (p for p in candidate_dirs if p.exists() and any(p.iterdir())),
+                None,
+            )
+            if local_model_dir is not None:
+                logger.info(f"📂 Found local model cache: {local_model_dir}")
+                pipeline_source = str(local_model_dir)
             else:
-                logger.info(f"🌐 Local model not found at {local_cache_path}, attempting auto-download...")
+                logger.info(
+                    f"🌐 Local model not found at {[str(p) for p in candidate_dirs]}, "
+                    "will use PaddleX auto-download into project models-offline/paddlex_cache..."
+                )
 
             try:
                 # 创建 Pipeline
                 self._pipeline = create_pipeline(
                     pipeline=pipeline_source,
-                    device=f"gpu:{self.gpu_id}",
+                    device=device_arg,
                     use_hpip=False,  # 禁用高性能推理代理，以获得更好兼容性
                 )
 
@@ -358,8 +393,8 @@ class PaddleOCRVLEngine:
                         saved_mds = list(page_dir.glob("*.md"))
                         if saved_mds:
                             page_md = saved_mds[0].read_text(encoding="utf-8")
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.debug(f"忽略非致命异常: {exc}")
 
                 if page_md:
                     markdown_pages.append(page_md)

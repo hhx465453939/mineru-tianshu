@@ -116,26 +116,75 @@
     <!-- 模型检测与状态 -->
     <div class="mb-6 lg:mb-8">
       <div class="card">
-        <div class="mb-3 flex items-center justify-between gap-3 lg:mb-4">
+        <div class="mb-3 flex flex-wrap items-center justify-between gap-3 lg:mb-4">
           <h2 class="text-base lg:text-lg font-semibold text-gray-900">{{ $t('dashboard.modelStatus') }}</h2>
-          <button
-            v-if="authStore.isManager"
-            @click="triggerModelPreload"
-            :disabled="preloadStarting || preloadStatus?.running"
-            class="btn btn-secondary btn-sm disabled:opacity-50 disabled:cursor-not-allowed"
-          >
-            {{ preloadStarting || preloadStatus?.running ? $t('dashboard.modelPreloading') : $t('dashboard.preloadModels') }}
-          </button>
+          <div v-if="authStore.isManager" class="flex flex-wrap items-center gap-2">
+            <select
+              v-model="preloadSource"
+              :disabled="preloadStarting || preloadStatus?.running"
+              :title="$t('dashboard.preloadSourceLabel')"
+              class="rounded-md border border-gray-300 bg-white px-2 py-1 text-xs text-gray-700 disabled:opacity-50 dark:border-gray-600 dark:bg-gray-800 dark:text-gray-200"
+            >
+              <option value="auto">{{ $t('dashboard.downloadSourceAuto') }}</option>
+              <option value="modelscope">{{ $t('dashboard.downloadSourceModelscope') }}</option>
+              <option value="huggingface">{{ $t('dashboard.downloadSourceHuggingface') }}</option>
+              <option value="hf-mirror">{{ $t('dashboard.downloadSourceHfMirror') }}</option>
+            </select>
+            <button
+              @click="triggerModelPreload"
+              :disabled="preloadStarting || preloadStatus?.running"
+              class="btn btn-secondary btn-sm disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              {{ preloadStarting || preloadStatus?.running ? $t('dashboard.modelPreloading') : $t('dashboard.preloadModels') }}
+            </button>
+          </div>
         </div>
         <p v-if="modelsStatus?.catalog?.length" class="mb-3 text-xs text-gray-500">
           {{ $t('dashboard.modelCatalog') }}:
           {{ modelsStatus.catalog.map(item => `${item.name}${item.required ? ' (required)' : ''}`).join('，') }}
         </p>
-        <div v-if="preloadStatus" class="mb-3 rounded border border-gray-200 bg-gray-50 px-3 py-2 text-xs text-gray-600">
+        <div
+          v-if="sourceInfo"
+          class="mb-3 rounded border border-gray-200 bg-gray-50 px-3 py-2 text-xs text-gray-600 dark:border-gray-700 dark:bg-gray-800/50 dark:text-gray-300"
+        >
+          <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
+            <span class="font-medium text-gray-700 dark:text-gray-200">
+              {{ $t('dashboard.downloadSource') }}: {{ sourceInfo.selected_label || sourceInfo.selected }}
+            </span>
+            <span
+              v-for="probe in sourceInfo.results || []"
+              :key="probe.id"
+              :class="probe.ok ? 'text-green-600 dark:text-green-400' : 'text-red-500 dark:text-red-400'"
+            >
+              {{ probe.label }}:
+              {{ probe.ok && probe.latency_ms != null ? `${Math.round(probe.latency_ms)} ms` : $t('dashboard.sourceUnreachable') }}
+            </span>
+            <button
+              type="button"
+              @click="refreshSources"
+              :disabled="sourcesLoading"
+              class="text-primary-600 hover:text-primary-700 disabled:opacity-50 dark:text-primary-400"
+            >
+              {{ sourcesLoading ? $t('common.loading') : $t('dashboard.refreshSources') }}
+            </button>
+          </div>
+          <p v-if="sourceInfo.reason" class="mt-1 text-gray-500 dark:text-gray-400">{{ sourceInfo.reason }}</p>
+          <p v-if="modelsStatus?.models_offline_root" class="mt-1 break-all text-gray-500 dark:text-gray-400">
+            {{ $t('dashboard.modelCacheDir') }}: {{ modelsStatus.models_offline_root }}
+          </p>
+        </div>
+        <div v-if="preloadStatus" class="mb-3 rounded border border-gray-200 bg-gray-50 px-3 py-2 text-xs text-gray-600 dark:border-gray-700 dark:bg-gray-800/50 dark:text-gray-300">
           <p v-if="preloadStatus.running">{{ $t('dashboard.modelPreloading') }}</p>
           <p v-else-if="preloadStatus.success_flag === true">{{ $t('dashboard.modelPreloadSuccess') }}</p>
-          <p v-else-if="preloadStatus.success_flag === false">{{ $t('dashboard.modelPreloadFailed') }}</p>
+          <p v-else-if="preloadStatus.success_flag === false" class="text-red-600 dark:text-red-400">
+            {{ $t('dashboard.modelPreloadFailed') }}<span v-if="preloadStatus.error">: {{ preloadStatus.error }}</span>
+          </p>
+          <p v-if="preloadStatus.source">{{ $t('dashboard.preloadSourceLabel') }}: {{ preloadStatus.source }}</p>
           <p v-if="preloadStatus.output_dir">Output: {{ preloadStatus.output_dir }}</p>
+          <details v-if="preloadStatus.logs?.length" class="mt-1">
+            <summary class="cursor-pointer">{{ $t('dashboard.preloadLogs') }} ({{ preloadStatus.logs.length }})</summary>
+            <pre class="mt-1 max-h-48 overflow-auto whitespace-pre-wrap break-all rounded bg-gray-900 p-2 text-[11px] text-gray-100">{{ preloadStatus.logs.slice(-80).join('\n') }}</pre>
+          </details>
         </div>
         <div v-if="modelsStatusLoading" class="py-4 text-center text-gray-500">
           <LoadingSpinner :text="$t('common.loading')" />
@@ -245,15 +294,19 @@
 
 <script setup lang="ts">
 import { ref, computed, onMounted, onUnmounted } from 'vue'
+import { useI18n } from 'vue-i18n'
 import { useTaskStore, useQueueStore, useAuthStore } from '@/stores'
 import { formatRelativeTime } from '@/utils/format'
 import {
   getModelsStatus,
   getModelPreloadStatus,
+  getModelSources,
   startModelPreload,
   type ModelsStatusResponse,
   type ModelPreloadStatusResponse,
+  type ModelDownloadSourceInfo,
 } from '@/api/systemApi'
+import { toast } from '@/utils/toast'
 import StatCard from '@/components/StatCard.vue'
 import StatusBadge from '@/components/StatusBadge.vue'
 import LoadingSpinner from '@/components/LoadingSpinner.vue'
@@ -277,12 +330,16 @@ import {
 const taskStore = useTaskStore()
 const queueStore = useQueueStore()
 const authStore = useAuthStore()
+const { t } = useI18n()
 
 const modelsStatus = ref<ModelsStatusResponse | null>(null)
 const modelsStatusLoading = ref(true)
 const dismissModelTip = ref(false)
 const preloadStatus = ref<ModelPreloadStatusResponse | null>(null)
 const preloadStarting = ref(false)
+const preloadSource = ref('auto')
+const sourceInfo = ref<ModelDownloadSourceInfo | null>(null)
+const sourcesLoading = ref(false)
 let preloadTimer: number | null = null
 
 // ---- 跨平台预下载命令 ----
@@ -345,12 +402,31 @@ async function loadModelsStatus() {
     const res = await getModelsStatus()
     if (res.success) {
       modelsStatus.value = res
+      if (res.download_source) {
+        sourceInfo.value = res.download_source
+      }
       activeCommandId.value = resolveDefaultCommandId()
     }
   } catch {
     modelsStatus.value = null
   } finally {
     modelsStatusLoading.value = false
+  }
+}
+
+async function refreshSources() {
+  sourcesLoading.value = true
+  try {
+    const res = await getModelSources(true)
+    if (res.success && res.download_source) {
+      sourceInfo.value = res.download_source
+    } else if (res.error) {
+      toast.error(res.error)
+    }
+  } catch (error: any) {
+    toast.error(error?.response?.data?.detail || t('dashboard.sourceProbeFailed'))
+  } finally {
+    sourcesLoading.value = false
   }
 }
 
@@ -380,11 +456,11 @@ function startPreloadPolling() {
 async function triggerModelPreload() {
   preloadStarting.value = true
   try {
-    await startModelPreload()
+    await startModelPreload(undefined, undefined, false, preloadSource.value || 'auto')
     await loadModelPreloadStatus()
     startPreloadPolling()
   } catch (error: any) {
-    alert(error?.response?.data?.detail || '启动模型预下载失败')
+    toast.error(error?.response?.data?.detail || t('dashboard.preloadStartFailed'))
   } finally {
     preloadStarting.value = false
   }

@@ -68,8 +68,9 @@ openai>=1.50.0
 
 # 6. 安全、认证与协议
 pyjwt>=2.10.0
-pydantic==2.10.5
-pydantic-core==2.27.2
+# mineru[all]>=3.0.9 在 Windows 依赖 lmdeploy/openai-harmony，要求 pydantic>=2.11.7
+pydantic==2.12.3
+pydantic-core==2.41.4
 email-validator>=2.2.0
 mcp==1.1.2
 sse-starlette==2.2.1

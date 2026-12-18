@@ -171,8 +171,8 @@ class VLLMController:
                     conflict.stop()
                     time.sleep(2)  # 等待释放
                     logger.info(f"✅ Service {conflict_container} stopped.")
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug(f"忽略非致命异常: {exc}")
 
             # 2. 检查并启动目标容器
             try:
@@ -197,8 +197,8 @@ class VLLMController:
         finally:
             try:
                 client.close()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug(f"忽略非致命异常: {exc}")
 
 
 # ==============================================================================
@@ -242,11 +242,51 @@ class MinerUWorkerAPI(ls.LitAPI):
         Args:
             device: 设备 ID (cuda:0, cuda:1, cpu 等)
         """
-        # 【最先】把 ModelScope/HF 模型缓存重定向到项目内 models-offline。
+        # 【最先】把 ModelScope/HF/PaddleX 模型缓存重定向到项目内 models-offline。
         # 必须在下方 import mineru/paddleocr/funasr 之前生效；防御非 start_all 启动场景（如 exe 直拉 worker）。
-        from utils.model_cache import configure_model_cache_env
+        project_root = Path(__file__).parent.parent
+        from utils.model_cache import (
+            configure_model_cache_env,
+            get_mineru_config_path,
+            is_local_mineru_ready,
+        )
+        from utils.model_source import (
+            apply_download_source,
+            normalize_source,
+            resolve_download_source,
+        )
 
-        configure_model_cache_env()
+        configure_model_cache_env(project_root)
+
+        # 选源：auto 时探测网络，取最快可达源；显式配置则直接使用（非法值回退 auto）
+        source_pref = os.getenv("MODEL_DOWNLOAD_SOURCE", "auto")
+        try:
+            source_pref = normalize_source(source_pref)
+        except ValueError as exc:
+            logger.warning(f"⚠️  {exc}，回退 auto")
+            source_pref = "auto"
+        source_decision = resolve_download_source(
+            source_pref, timeout=2.0, always_probe=False
+        )
+        applied_source_env = apply_download_source(source_decision)
+        logger.info(
+            f"📦 Model source: {source_decision['selected_label']} "
+            f"(MINERU_MODEL_SOURCE={applied_source_env['MINERU_MODEL_SOURCE']}, "
+            f"HF_ENDPOINT={applied_source_env['HF_ENDPOINT']}) - {source_decision['reason']}"
+        )
+
+        # 项目内已预下载完整的 MinerU 3.x 本地模型时，直接走 local 模式，避免重复下载
+        if is_local_mineru_ready(project_root):
+            os.environ["MINERU_MODEL_SOURCE"] = "local"
+            os.environ["MINERU_TOOLS_CONFIG_JSON"] = str(get_mineru_config_path(project_root))
+            logger.info(
+                "📦 MinerU local mode enabled: 使用项目内预下载模型 "
+                f"({get_mineru_config_path(project_root)})"
+            )
+        else:
+            logger.info(
+                "📦 MinerU 本地模型未就绪，将使用远端源按需下载到项目内 models-offline"
+            )
 
         ## 配置每个 Worker 的全局索引并尝试性分配self.paddleocr_vl_vllm_api
         with self._global_worker_counter.get_lock():
@@ -275,21 +315,7 @@ class MinerUWorkerAPI(ls.LitAPI):
             os.environ["MINERU_DEVICE_MODE"] = "cuda:0"
             logger.info(f"🎯 [GPU Isolation] Set CUDA_VISIBLE_DEVICES={gpu_id}")
 
-        # 配置模型源
-        model_source = os.getenv("MODEL_DOWNLOAD_SOURCE", "auto").lower()
-        if model_source in ["modelscope", "auto"]:
-            try:
-                import importlib.util
-                importlib.util.find_spec("modelscope")
-                os.environ["MINERU_MODEL_SOURCE"] = "modelscope"
-                logger.info(f"📦 Model download source: ModelScope (国内推荐)")
-            except ImportError:
-                if model_source == "modelscope":
-                    logger.warning("⚠️  ModelScope not available, falling back to HuggingFace")
-
-        if model_source == "huggingface":
-            hf_endpoint = os.getenv("HF_ENDPOINT", "https://hf-mirror.com")
-            os.environ.setdefault("HF_ENDPOINT", hf_endpoint)
+        # 模型源/缓存环境已在 setup() 最先处（import mineru 之前）配置完毕，这里不再重复设置。
 
         # 设备配置
         self.device = device
@@ -387,8 +413,8 @@ class MinerUWorkerAPI(ls.LitAPI):
                             stats = self.task_db.get_queue_stats()
                             if loop_count % 100 == 0:
                                 logger.info(f"💤 {self.worker_id} idle. Queue stats: {stats}")
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            logger.debug(f"忽略非致命异常: {exc}")
                         last_stats_log = loop_count
                     time.sleep(self.poll_interval)
 
@@ -408,8 +434,8 @@ class MinerUWorkerAPI(ls.LitAPI):
             if task and task.get("status") == "cancelled":
                 logger.info(f"🛑 Task {task_id} has been cancelled by user, aborting...")
                 return True
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug(f"忽略非致命异常: {exc}")
         return False
 
     def _process_task(self, task: dict):
@@ -676,7 +702,9 @@ class MinerUWorkerAPI(ls.LitAPI):
         if self.paddleocr_vl_engine is None:
             from paddleocr_vl import PaddleOCRVLEngine
 
-            self.paddleocr_vl_engine = PaddleOCRVLEngine(device="cuda:0", model_name="PaddleOCR-VL-1.5")
+            self.paddleocr_vl_engine = PaddleOCRVLEngine(
+                device=self.engine_device, model_name="PaddleOCR-VL-1.5"
+            )
 
         output_dir = Path(self.output_dir) / Path(file_path).stem
         output_dir.mkdir(parents=True, exist_ok=True)
@@ -820,11 +848,39 @@ class MinerUWorkerAPI(ls.LitAPI):
     # -------------------------------------------------------------------------
     # Utilities
     # -------------------------------------------------------------------------
+    @staticmethod
+    def _find_libreoffice_binary() -> Optional[str]:
+        """查找 LibreOffice 可执行文件（兼容 Windows soffice.exe 与 Unix libreoffice）。"""
+        for name in ("libreoffice", "soffice"):
+            found = shutil.which(name)
+            if found:
+                return found
+        candidates = [
+            Path(r"C:\Program Files\LibreOffice\program\soffice.exe"),
+            Path(r"C:\Program Files (x86)\LibreOffice\program\soffice.exe"),
+            Path("/usr/bin/libreoffice"),
+            Path("/usr/bin/soffice"),
+            Path("/opt/libreoffice/program/soffice"),
+            Path("/Applications/LibreOffice.app/Contents/MacOS/soffice"),
+        ]
+        for candidate in candidates:
+            if candidate.exists():
+                return str(candidate)
+        return None
+
     def _convert_office_to_pdf(self, file_path: str) -> str:
         input_file = Path(file_path)
         final_pdf = input_file.parent / f"{input_file.stem}.pdf"
         if final_pdf.exists():
             final_pdf.unlink()
+
+        binary = self._find_libreoffice_binary()
+        if not binary:
+            raise RuntimeError(
+                "未检测到 LibreOffice（libreoffice/soffice）。"
+                "请安装 LibreOffice 后重试，或将 convert_office_to_pdf 设为 false。"
+                "说明：.docx 可直接由 MinerU 3.x 原生解析，无需 LibreOffice。"
+            )
 
         try:
             with tempfile.TemporaryDirectory(prefix="libreoffice_") as temp_dir:
@@ -832,7 +888,7 @@ class MinerUWorkerAPI(ls.LitAPI):
                 temp_input = temp_path / input_file.name
                 shutil.copy2(input_file, temp_input)
 
-                cmd = ["libreoffice", "--headless", "--convert-to", "pdf", "--outdir", str(temp_path), str(temp_input)]
+                cmd = [binary, "--headless", "--convert-to", "pdf", "--outdir", str(temp_path), str(temp_input)]
                 subprocess.run(cmd, check=True, timeout=120, capture_output=True)
 
                 temp_pdf = temp_path / f"{input_file.stem}.pdf"
@@ -853,6 +909,13 @@ class MinerUWorkerAPI(ls.LitAPI):
         if not target_fmt:
             raise ValueError(f"Unsupported old format: {input_file.suffix}")
 
+        binary = self._find_libreoffice_binary()
+        if not binary:
+            raise RuntimeError(
+                "未检测到 LibreOffice（libreoffice/soffice），无法转换旧版 Office 格式。"
+                "请安装 LibreOffice 后重试。"
+            )
+
         final_new = input_file.parent / f"{input_file.stem}.{target_fmt}"
         if final_new.exists():
             final_new.unlink()
@@ -864,7 +927,7 @@ class MinerUWorkerAPI(ls.LitAPI):
                 shutil.copy2(input_file, temp_input)
 
                 cmd = [
-                    "libreoffice",
+                    binary,
                     "--headless",
                     "--convert-to",
                     target_fmt,
@@ -988,8 +1051,8 @@ class MinerUWorkerAPI(ls.LitAPI):
                         if "page_idx" in p:
                             p["page_idx"] += offset
                         json_pages.append(p)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug(f"忽略非致命异常: {exc}")
 
         (parent_out / "result.md").write_text("\n\n\n\n".join(md_parts), encoding="utf-8")
         if json_pages:
@@ -1009,8 +1072,8 @@ class MinerUWorkerAPI(ls.LitAPI):
             try:
                 if child.get("file_path"):
                     Path(child["file_path"]).unlink(missing_ok=True)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug(f"忽略非致命异常: {exc}")
 
     # LitServe Interfaces
     def decode_request(self, request):
@@ -1060,8 +1123,8 @@ def start_litserve_workers(
             distribution("torch")
             if check_cuda_with_nvidia_smi() > 0:
                 return "cuda"
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug(f"忽略非致命异常: {exc}")
         return "cpu"
 
     if output_dir is None:

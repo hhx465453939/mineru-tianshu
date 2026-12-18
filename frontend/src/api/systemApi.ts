@@ -15,6 +15,31 @@ export interface ModelStatusItem {
   name: string
   cache_hint: string
   message: string
+  path?: string
+  required?: boolean
+}
+
+/** 单个下载源探测结果 */
+export interface ModelSourceProbe {
+  id: string
+  label: string
+  endpoint: string
+  ok: boolean
+  latency_ms: number | null
+  error?: string | null
+}
+
+/** 下载源决策（配置值 / 推荐源 / HF 官方与镜像中较快的 endpoint） */
+export interface ModelDownloadSourceInfo {
+  configured: string
+  selected: string
+  selected_label?: string
+  recommended?: string | null
+  hf_source?: string | null
+  hf_endpoint?: string
+  hf_latency_ms?: number | null
+  reason: string
+  results: ModelSourceProbe[]
 }
 
 /** 跨平台预下载命令（后端按服务器平台生成） */
@@ -41,11 +66,22 @@ export interface ModelsStatusResponse {
   any_ready: boolean
   any_missing: boolean
   first_use_tip: string
+  /** 项目内模型缓存根目录 */
+  models_offline_root?: string
+  /** 当前下载源与各候选源测速结果 */
+  download_source?: ModelDownloadSourceInfo
   /** 服务器运行平台：win32 / darwin / linux */
   server_platform?: string
   /** 各平台预下载命令列表 */
   download_commands?: ModelDownloadCommand[]
   timestamp: string
+}
+
+export interface ModelSourcesResponse {
+  success: boolean
+  download_source: ModelDownloadSourceInfo
+  error?: string | null
+  timestamp?: string
 }
 
 export interface ModelPreloadStartResponse {
@@ -54,6 +90,7 @@ export interface ModelPreloadStartResponse {
   output_dir: string
   models?: string
   force: boolean
+  source?: string
   started_at: string
 }
 
@@ -66,6 +103,7 @@ export interface ModelPreloadStatusResponse {
   return_code: number | null
   error: string | null
   output_dir: string | null
+  source?: string | null
   logs: string[]
 }
 
@@ -78,18 +116,30 @@ export async function getModelsStatus(): Promise<ModelsStatusResponse> {
 }
 
 /**
+ * 探测 ModelScope / HuggingFace / HF-Mirror 下载源（可强制重新测速）
+ */
+export async function getModelSources(force: boolean = false): Promise<ModelSourcesResponse> {
+  const response = await apiClient.get<ModelSourcesResponse>('/api/v1/models/sources', {
+    params: { force },
+  })
+  return response.data
+}
+
+/**
  * 启动模型预下载（后台任务）
  */
 export async function startModelPreload(
   outputDir?: string,
   models?: string,
-  force: boolean = false
+  force: boolean = false,
+  source?: string
 ): Promise<ModelPreloadStartResponse> {
   const response = await apiClient.post<ModelPreloadStartResponse>('/api/v1/models/preload/start', null, {
     params: {
       output_dir: outputDir,
       models,
       force,
+      source,
     },
   })
   return response.data

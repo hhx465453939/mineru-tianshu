@@ -44,9 +44,13 @@ export function showToast(options: ToastOptions) {
     fontFamily: 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
   })
 
-  // 添加图标
+  // 添加图标（使用 DOMParser 解析静态 SVG 常量，避免 innerHTML 注入风险）
   const icon = document.createElement('span')
-  icon.innerHTML = getToastIcon(type)
+  const svgDoc = new DOMParser().parseFromString(getToastIcon(type), 'image/svg+xml')
+  const svgEl = svgDoc.documentElement
+  if (svgEl && svgEl.nodeName.toLowerCase() === 'svg') {
+    icon.appendChild(document.importNode(svgEl, true))
+  }
   Object.assign(icon.style, {
     flexShrink: '0',
     width: '20px',
@@ -54,9 +58,9 @@ export function showToast(options: ToastOptions) {
     color: colors.text,
   })
 
-  // 添加文字 - 使用 innerText 而不是 textContent
+  // 添加文字
   const messageEl = document.createElement('span')
-  messageEl.innerText = message
+  messageEl.textContent = message
   Object.assign(messageEl.style, {
     flex: '1',
     wordBreak: 'break-word',
@@ -72,15 +76,6 @@ export function showToast(options: ToastOptions) {
 
   // 添加到页面
   document.body.appendChild(toast)
-
-  // 添加调试信息
-  console.log('Toast created:', {
-    message,
-    type,
-    messageElement: messageEl,
-    textContent: messageEl.innerText,
-    computedStyle: window.getComputedStyle(messageEl).color
-  })
 
   // 自动移除
   setTimeout(() => {

@@ -7,6 +7,7 @@ MinerU Tianshu - Authentication Database
 
 import sqlite3
 import hashlib
+import os
 import secrets
 import uuid
 from contextlib import contextmanager
@@ -135,7 +136,9 @@ class AuthDB:
 
             if admin_count == 0:
                 admin_id = str(uuid.uuid4())
-                admin_password = "admin123"  # 默认密码，生产环境应该修改
+                configured_password = os.getenv("DEFAULT_ADMIN_PASSWORD")
+                generated_password = configured_password is None
+                admin_password = configured_password or secrets.token_urlsafe(12)
                 password_hash = self._hash_password(admin_password)
 
                 cursor.execute(
@@ -145,8 +148,14 @@ class AuthDB:
                 """,
                     (admin_id, "admin", "admin@example.com", password_hash, "System Administrator", "admin"),
                 )
-                logger.warning(f"🔐 Created default admin account: admin / {admin_password}")
-                logger.warning("⚠️  Please change the default password immediately!")
+                if generated_password:
+                    logger.warning(f"🔐 Created default admin account: admin / {admin_password}")
+                    logger.warning("⚠️  Please change the default password immediately!")
+                else:
+                    logger.warning(
+                        "🔐 Created default admin account: admin / (from DEFAULT_ADMIN_PASSWORD env)"
+                    )
+                    logger.warning("⚠️  Please change the default password immediately!")
 
     @staticmethod
     def _hash_password(password: str) -> str:
@@ -498,35 +507,3 @@ class AuthDB:
             created_at=datetime.fromisoformat(row["created_at"]),
             last_login=datetime.fromisoformat(row["last_login"]) if row["last_login"] else None,
         )
-
-
-if __name__ == "__main__":
-    # 测试代码
-    from pathlib import Path
-
-    test_db = "test_auth.db"
-    auth_db = AuthDB(test_db)
-
-    # 测试创建用户
-    from .models import UserCreate
-
-    user_data = UserCreate(username="testuser", email="test@example.com", password="password123", role=UserRole.USER)
-
-    user = auth_db.create_user(user_data)
-    print(f"Created user: {user}")
-
-    # 测试认证
-    auth_user = auth_db.authenticate_user("testuser", "password123")
-    print(f"Authenticated: {auth_user}")
-
-    # 测试创建 API Key
-    api_key_data = auth_db.create_api_key(user.user_id, "Test API Key", expires_days=30)
-    print(f"Created API Key: {api_key_data}")
-
-    # 测试验证 API Key
-    verified_user = auth_db.verify_api_key(api_key_data["api_key"])
-    print(f"Verified user from API Key: {verified_user}")
-
-    # 清理
-    Path(test_db).unlink(missing_ok=True)
-    print("✅ Test completed!")

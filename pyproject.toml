@@ -7,6 +7,20 @@ version = "1.0.0"
 description = "MinerU Tianshu - Enterprise AI Data Processing Platform"
 requires-python = ">=3.12"
 
+# 可选完整引擎依赖（Windows 源码部署 / 水印去除 / PaddleOCR-VL 本地推理）
+# 默认部署由 Dockerfile 按需安装；此处声明供依赖检查与打包工具识别。
+[project.optional-dependencies]
+full = [
+    "torch>=2.0.0",
+    "paddlepaddle>=3.0.0",
+    "paddleocr>=3.0.0",
+    "paddlex>=3.4.0",
+    "ultralytics>=8.0.0",
+    "simple-lama-inpainting>=0.1.0",
+]
+
+# 注：NVIDIA GPU 环境请将 paddlepaddle 替换为 paddlepaddle-gpu（见 docs/WINDOWS_DEPLOYMENT.md）。
+
 # ============================================================
 # Ruff - Fast Python Linter & Formatter
 # Docs: https://docs.astral.sh/ruff/

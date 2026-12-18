@@ -434,8 +434,8 @@ async def get_task_status(
                 }
                 for child in children
             ]
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug(f"忽略非致命异常: {exc}")
 
     if task["status"] == "completed":
         if not task["result_path"] or task["result_path"] == "CLEARED":
@@ -480,8 +480,8 @@ async def get_task_status(
                             rel_path = preview_pdf.relative_to(OUTPUT_DIR)
                             encoded_path = quote(str(rel_path).replace("\\", "/"), safe="/")
                             response["data"]["pdf_path"] = encoded_path
-                        except ValueError:
-                            pass
+                        except ValueError as exc:
+                            logger.debug(f"忽略非致命异常: {exc}")
 
                     if format in ["markdown", "both"] and md_files:
                         md_file = next((f for f in md_files if f.name == "result.md"), md_files[0])
@@ -505,8 +505,8 @@ async def get_task_status(
                                 json_content = json_lib.load(f)
                             response["data"]["json_file"] = json_file.name
                             response["data"]["json_content"] = json_content
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            logger.debug(f"忽略非致命异常: {exc}")
                     elif format == "json" and not json_files:
                         response["data"]["message"] = "JSON format not available for this backend"
 
@@ -833,8 +833,8 @@ async def clear_failed_tasks_endpoint(current_user: User = Depends(require_permi
             if f_path and Path(f_path).exists():
                 try:
                     Path(f_path).unlink()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug(f"忽略非致命异常: {exc}")
 
             # 从数据库中彻底删除
             cursor.execute("DELETE FROM tasks WHERE task_id = ?", (t_id,))
@@ -1042,6 +1042,43 @@ async def reset_stale_tasks(
     }
 
 
+def _find_libreoffice_binary() -> Optional[str]:
+    """查找 LibreOffice 可执行文件（兼容 Windows soffice.exe 与 Unix libreoffice）。"""
+    for name in ("libreoffice", "soffice"):
+        found = shutil.which(name)
+        if found:
+            return found
+    candidates = [
+        Path(r"C:\Program Files\LibreOffice\program\soffice.exe"),
+        Path(r"C:\Program Files (x86)\LibreOffice\program\soffice.exe"),
+        Path("/usr/bin/libreoffice"),
+        Path("/usr/bin/soffice"),
+        Path("/opt/libreoffice/program/soffice"),
+        Path("/Applications/LibreOffice.app/Contents/MacOS/soffice"),
+    ]
+    for candidate in candidates:
+        if candidate.exists():
+            return str(candidate)
+    return None
+
+
+def _docker_available() -> bool:
+    """检测 Docker 守护进程是否可用（带超时，避免拖慢引擎信息接口）。"""
+    if not shutil.which("docker"):
+        return False
+    try:
+        result = subprocess.run(
+            ["docker", "info", "--format", "{{.ServerVersion}}"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        return result.returncode == 0
+    except Exception:
+        return False
+
+
 @router.get("/engines", tags=["系统信息"])
 async def list_engines():
     import importlib.util
@@ -1065,8 +1102,8 @@ async def list_engines():
             cuda_version = torch.version.cuda or "N/A"
             gpu_name = torch.cuda.get_device_name(0)
             gpu_memory_gb = round(torch.cuda.get_device_properties(0).total_memory / 1024**3, 1)
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug(f"忽略非致命异常: {exc}")
 
     system_info = {
         "python": sys.version.split()[0],
@@ -1106,6 +1143,25 @@ async def list_engines():
         if name == "pipeline":
             return {"available": True, "effective_backend": "pipeline", "unavailable_reason": None}
         if mineru_supports_hybrid:
+            # local 模式下 VLM 模型未预下载时，MinerU 会自动降级为 Pipeline，提前告知用户
+            if name in ("vlm-auto-engine", "hybrid-auto-engine") and os.getenv(
+                "MINERU_MODEL_SOURCE", ""
+            ).lower() == "local":
+                try:
+                    from utils.model_cache import get_models_offline_root, is_vlm_model_ready
+
+                    vlm_root = get_models_offline_root(Path(__file__).resolve().parent.parent) / "MinerU2.5-2509-1.2B"
+                    if not is_vlm_model_ready(vlm_root):
+                        return {
+                            "available": False,
+                            "effective_backend": "pipeline",
+                            "unavailable_reason": (
+                                "本地未预下载 VLM 模型（MinerU2.5-2509-1.2B），提交后自动降级为 Pipeline；"
+                                "预下载 mineru_vlm 后可用"
+                            ),
+                        }
+                except Exception as exc:
+                    logger.debug(f"VLM local readiness check warning: {exc}")
             return {"available": True, "effective_backend": name, "unavailable_reason": None}
         if name == "hybrid-auto-engine":
             reason = f"Hybrid 模式需要 MinerU 3.x，当前为 {mineru_ver}，提交后会自动降级为 Pipeline"
@@ -1156,6 +1212,8 @@ async def list_engines():
                 "supported_formats": [".docx", ".xlsx", ".pptx", ".doc", ".xls", ".ppt", ".html", ".txt", ".csv"],
                 "features": ["文本提取", "基础格式保留", "图片提取（DOCX）"],
                 "note": "推荐启用 convert_office_to_pdf 参数以获得更好的图片提取效果",
+                "available": _pkg_version("markitdown") != "N/A",
+                "unavailable_reason": None if _pkg_version("markitdown") != "N/A" else "未安装 markitdown",
             },
             {
                 "name": "LibreOffice + MinerU (完整)",
@@ -1165,9 +1223,23 @@ async def list_engines():
                 "supported_formats": [".docx", ".xlsx", ".pptx", ".doc", ".xls", ".ppt"],
                 "features": ["完整格式保留", "完整图片提取", "表格识别", "公式识别"],
                 "requirement": "需要设置 convert_office_to_pdf=true",
+                "available": bool(_find_libreoffice_binary()),
+                "unavailable_reason": (
+                    None
+                    if _find_libreoffice_binary()
+                    else "未检测到 LibreOffice（libreoffice/soffice）；.docx 可直接由 MinerU 原生解析，"
+                    ".doc/.xls/.ppt 与 convert_office_to_pdf 需要安装 LibreOffice"
+                ),
             },
         ],
     }
+
+    # OCR / 音频 / 视频引擎：按真实依赖判定可用性
+    paddle_ver = _pkg_version("paddlepaddle-gpu")
+    if paddle_ver == "N/A":
+        paddle_ver = _pkg_version("paddlepaddle")
+    paddleocr_ready = paddle_ver != "N/A" and importlib.util.find_spec("paddleocr") is not None
+    paddleocr_reason = None if paddleocr_ready else "缺少 paddlepaddle / paddleocr 依赖（uv pip install paddlepaddle-gpu paddleocr）"
 
     if importlib.util.find_spec("paddleocr_vl") is not None:
         engines["ocr"].append(
@@ -1176,36 +1248,52 @@ async def list_engines():
                 "display_name": "PaddleOCR-VL v1.5 (0.9B)",
                 "version": paddleocr_ver,
                 "supported_formats": [".pdf", ".png", ".jpg", ".jpeg"],
+                "available": paddleocr_ready,
+                "unavailable_reason": paddleocr_reason,
             }
         )
 
     if importlib.util.find_spec("paddleocr_vl_vllm") is not None:
+        docker_ready = _docker_available()
         engines["ocr"].append(
             {
                 "name": "paddleocr-vl-vllm",
                 "display_name": "PaddleOCR-VL v1.5 (0.9B) (vLLM)",
                 "version": paddleocr_ver,
                 "supported_formats": [".pdf", ".png", ".jpg", ".jpeg"],
+                "available": paddleocr_ready and docker_ready,
+                "unavailable_reason": (
+                    None
+                    if paddleocr_ready and docker_ready
+                    else ("需要 Docker 守护进程与 vLLM 容器（当前 Docker 不可用）" if not docker_ready else paddleocr_reason)
+                ),
             }
         )
 
+    funasr_ver = _pkg_version("funasr")
     if importlib.util.find_spec("audio_engines") is not None:
+        audio_ready = funasr_ver != "N/A"
         engines["audio"].append(
             {
                 "name": "sensevoice",
                 "display_name": "SenseVoice",
-                "version": _pkg_version("funasr"),
+                "version": funasr_ver,
                 "supported_formats": [".wav", ".mp3", ".flac", ".m4a", ".ogg"],
+                "available": audio_ready,
+                "unavailable_reason": None if audio_ready else "未安装 funasr",
             }
         )
 
     if importlib.util.find_spec("video_engines") is not None:
+        video_ready = importlib.util.find_spec("cv2") is not None
         engines["video"].append(
             {
                 "name": "video",
                 "display_name": "Video Processing",
                 "version": "N/A",
                 "supported_formats": [".mp4", ".avi", ".mkv", ".mov", ".flv", ".wmv"],
+                "available": video_ready,
+                "unavailable_reason": None if video_ready else "缺少 opencv-python-headless 依赖",
             }
         )
 
@@ -1222,8 +1310,8 @@ async def list_engines():
                     "supported_formats": engine_info["extensions"],
                 }
             )
-    except ImportError:
-        pass
+    except ImportError as exc:
+        logger.debug(f"忽略非致命异常: {exc}")
 
     return {
         "success": True,
@@ -1253,63 +1341,37 @@ MODEL_PRELOAD_STATE = {
     "return_code": None,
     "error": None,
     "output_dir": None,
+    "source": None,
     "logs": [],
 }
 _model_preload_lock = threading.Lock()
 
 
 def _model_catalog():
-    return [
-        {
-            "key": "mineru",
-            "name": "MinerU PDF-Extract-Kit",
-            "required": True,
-            "auto_download": False,
-            "description": "PDF OCR and layout analysis models",
-        },
-        {
-            "key": "paddleocr",
-            "name": "PaddleOCR Multi-language Models",
-            "required": False,
-            "auto_download": True,
-            "description": "Will be downloaded automatically on first run (~2GB)",
-        },
-        {
-            "key": "sensevoice",
-            "name": "SenseVoice Audio Recognition",
-            "required": True,
-            "auto_download": False,
-            "description": "Multi-language speech recognition model",
-        },
-        {
-            "key": "paraformer",
-            "name": "Paraformer Speaker Diarization",
-            "required": False,
-            "auto_download": False,
-            "description": "Speaker diarization and VAD model",
-        },
-        {
-            "key": "yolo11",
-            "name": "YOLO11x Watermark Detection",
-            "required": False,
-            "auto_download": False,
-            "description": "Watermark detection model for document processing",
-        },
-        {
-            "key": "lama",
-            "name": "LaMa Watermark Inpainting",
-            "required": False,
-            "auto_download": True,
-            "description": "Will be downloaded by simple_lama_inpainting on first use",
-        },
-    ]
+    """模型清单：与 download_models.py 共享同一份定义，避免 key 不一致。"""
+    try:
+        from download_models import MODEL_ENTRIES, PRIMARY_MODEL_KEYS
+
+        return [
+            {
+                "key": key,
+                "name": MODEL_ENTRIES[key]["name"],
+                "required": bool(MODEL_ENTRIES[key].get("required", False)),
+                "auto_download": bool(MODEL_ENTRIES[key].get("auto_download", False)),
+                "description": MODEL_ENTRIES[key].get("description", ""),
+            }
+            for key in PRIMARY_MODEL_KEYS
+        ]
+    except Exception as exc:
+        logger.warning(f"Failed to load model catalog from download_models: {exc}")
+        return []
 
 
 def _model_download_commands() -> list:
     """构建跨平台手动预下载命令（下载到项目根目录 models-offline）。
 
-    优先使用项目自带 .venv 虚拟环境（backend/.venv），
-    未检测到虚拟环境时返回系统 python 的 fallback 命令。
+    后端虚拟环境位于 backend/.venv；命令默认在项目根目录执行，
+    避免在 backend 目录误用 `..\\.venv` 导致 PowerShell 找不到解释器。
     """
     backend_dir = Path(__file__).resolve().parent
     venv_win = backend_dir / ".venv" / "Scripts" / "python.exe"
@@ -1317,45 +1379,43 @@ def _model_download_commands() -> list:
     has_venv_win = venv_win.exists()
     has_venv_unix = venv_unix.exists()
 
-    def _win(powershell: bool) -> str:
-        sep = "; " if powershell else " && "
-        venv = r"..\.venv\Scripts\python.exe" if has_venv_win else None
-        if venv:
-            cmd = f"cd backend{sep}{venv} download_models.py --output ..\\models-offline"
-        else:
-            cmd = f"cd backend{sep}python download_models.py --output ..\\models-offline"
-        return cmd
-
-    def _unix() -> str:
-        venv = "../.venv/bin/python" if has_venv_unix else None
-        if venv:
-            return f"cd backend && {venv} download_models.py --output ../models-offline"
-        return "cd backend && python3 download_models.py --output ../models-offline"
+    win_fallback = "python backend\\download_models.py --output .\\models-offline"
+    win_command = (
+        ".\\backend\\.venv\\Scripts\\python.exe backend\\download_models.py --output .\\models-offline"
+        if has_venv_win
+        else win_fallback
+    )
+    unix_fallback = "python3 backend/download_models.py --output ./models-offline"
+    unix_command = (
+        "./backend/.venv/bin/python backend/download_models.py --output ./models-offline"
+        if has_venv_unix
+        else unix_fallback
+    )
 
     commands = [
         {
             "id": "windows",
             "label": "Windows",
             "platform": "win32",
-            "command": _win(True),
-            "fallback": "cd backend && python download_models.py --output ..\\models-offline",
-            "note": "适用于 PowerShell / CMD",
+            "command": win_command,
+            "fallback": win_fallback,
+            "note": "在项目根目录执行（PowerShell / CMD），自动测速选择最快下载源",
         },
         {
             "id": "macos",
             "label": "macOS",
             "platform": "darwin",
-            "command": _unix(),
-            "fallback": "cd backend && python3 download_models.py --output ../models-offline",
-            "note": "适用于 Terminal",
+            "command": unix_command,
+            "fallback": unix_fallback,
+            "note": "在项目根目录执行（Terminal），自动测速选择最快下载源",
         },
         {
             "id": "linux",
             "label": "Linux",
             "platform": "linux",
-            "command": _unix(),
-            "fallback": "cd backend && python3 download_models.py --output ../models-offline",
-            "note": "适用于 Bash / Zsh",
+            "command": unix_command,
+            "fallback": unix_fallback,
+            "note": "在项目根目录执行（Bash / Zsh），自动测速选择最快下载源",
         },
     ]
     return commands
@@ -1369,12 +1429,14 @@ def _append_model_preload_log(line: str):
             MODEL_PRELOAD_STATE["logs"] = MODEL_PRELOAD_STATE["logs"][-300:]
 
 
-def _run_model_preload(output_dir: str, selected_models: Optional[str], force: bool):
+def _run_model_preload(output_dir: str, selected_models: Optional[str], force: bool, source: Optional[str] = None):
     backend_dir = Path(__file__).parent
     script_path = backend_dir / "download_models.py"
     command = [os.sys.executable, str(script_path), "--output", output_dir]
     if selected_models:
         command.extend(["--models", selected_models])
+    if source:
+        command.extend(["--source", source])
     if force:
         command.append("--force")
 
@@ -1418,45 +1480,50 @@ async def get_models_status():
     """
     模型就绪状态（用于前端展示与首次使用提示）
 
-    检测各引擎默认缓存目录是否有模型文件，便于用户了解是否需等待首次下载。
+    逐模型校验实际文件/关键子路径（不再用“目录非空”误判），并返回下载源探测信息。
     """
-    # 各引擎缓存目录（已由 utils.model_cache 统一重定向到项目内 models-offline）
-    from utils.model_cache import get_active_cache_dirs
+    from download_models import MODEL_ENTRIES, PRIMARY_MODEL_KEYS, is_model_ready
+    from utils.model_cache import get_models_offline_root
+    from utils.model_source import resolve_download_source
 
-    dirs = get_active_cache_dirs()
+    output_root = get_models_offline_root(Path(__file__).resolve().parent.parent)
+    labels = {
+        "mineru_pipeline": "MinerU Pipeline（PDF-Extract-Kit）",
+        "mineru_vlm": "MinerU VLM（1.2B）",
+        "paddleocr_vl_1_5": "PaddleOCR-VL-1.5（OCR）",
+        "paddleocr_vl_0_9": "PaddleOCR-VL-0.9B（旧版，可选）",
+        "sensevoice": "SenseVoice（音频）",
+        "paraformer": "Paraformer（说话人分离）",
+        "yolo11": "YOLO11x（水印检测）",
+    }
     status = {}
+    for key in PRIMARY_MODEL_KEYS:
+        config = MODEL_ENTRIES[key]
+        ready, reason = is_model_ready(output_root, key)
+        target = output_root / config.get("target_dir", key)
+        status[key] = {
+            "ready": ready,
+            "name": labels.get(key, config["name"]),
+            "path": str(target),
+            "cache_hint": str(target),
+            "message": "已缓存" if ready else (reason or "未下载"),
+            "required": bool(config.get("required", False)),
+        }
 
-    # MinerU：ModelScope（当前默认源）或 HuggingFace 缓存 —— 均在项目内 models-offline
-    ms_hub = dirs["modelscope_hub"]
-    hf_hub = dirs["hf_hub"]
-    mineru_ready = _check_model_cache_dir(ms_hub) or _check_model_cache_dir(hf_hub)
-    status["mineru"] = {
-        "ready": mineru_ready,
-        "name": "MinerU（PDF 解析）",
-        "cache_hint": "项目内 models-offline/modelscope/hub 或 models-offline/huggingface/hub",
-        "message": "已缓存" if mineru_ready else "首次解析 PDF 时将自动下载（缓存到项目内 models-offline）",
-    }
-
-    # PaddleOCR-VL（SDK 自管理，本次未迁移，仍在用户主目录）
-    paddle_models = dirs["paddleocr_models"]
-    paddle_ready = _check_model_cache_dir(paddle_models)
-    status["paddleocr"] = {
-        "ready": paddle_ready,
-        "name": "PaddleOCR-VL",
-        "cache_hint": "~/.paddleocr/models（SDK 自管理，未迁移）",
-        "message": "已缓存" if paddle_ready else "首次使用该引擎时将自动下载（约 2GB）",
-    }
-
-    # SenseVoice：项目 models/sensevoice 或 ModelScope 缓存（ModelScope 已重定向到项目内）
-    sensevoice_local = dirs["sensevoice_local"]
-    ms_cache = ms_hub.parent  # models-offline/modelscope
-    sensevoice_ready = _check_model_cache_dir(sensevoice_local) or _check_model_cache_dir(ms_cache)
-    status["sensevoice"] = {
-        "ready": sensevoice_ready,
-        "name": "SenseVoice（音频）",
-        "cache_hint": "项目 models/sensevoice 或 models-offline/modelscope",
-        "message": "已缓存" if sensevoice_ready else "首次提交音频任务时将自动下载",
-    }
+    try:
+        source_pref = os.getenv("MODEL_DOWNLOAD_SOURCE", "auto")
+        download_source = resolve_download_source(
+            source_pref, timeout=2.0, always_probe=True
+        )
+    except Exception as exc:
+        logger.warning(f"Model source probe failed: {exc}")
+        download_source = {
+            "configured": "auto",
+            "selected": "modelscope",
+            "selected_label": "ModelScope",
+            "reason": f"探测失败: {exc}",
+            "results": [],
+        }
 
     any_ready = any(s["ready"] for s in status.values())
     any_missing = not all(s["ready"] for s in status.values())
@@ -1467,21 +1534,67 @@ async def get_models_status():
         "catalog": _model_catalog(),
         "any_ready": any_ready,
         "any_missing": any_missing,
-        "first_use_tip": "部分模型将在首次使用时自动下载，请保持网络畅通。如需手动预下载（推荐，可提前缓存全部模型），请在项目根目录打开终端，选择下方对应平台复制命令执行。",
+        "models_offline_root": str(output_root),
+        "download_source": download_source,
+        "first_use_tip": (
+            "部分模型尚未预下载到项目内 models-offline。可直接点击「一键预下载模型」"
+            "（自动测速选择最快源），或在项目根目录复制下方命令手动执行。"
+        ),
         "server_platform": sys.platform,
         "download_commands": _model_download_commands(),
         "timestamp": datetime.now().isoformat(),
     }
 
 
+@app.get("/api/v1/models/sources", tags=["系统信息"])
+async def get_model_sources(force: bool = Query(False, description="是否强制重新测速")):
+    """探测 ModelScope / HuggingFace / HF-Mirror 连通性与延迟，返回推荐下载源。"""
+    from utils.model_source import resolve_download_source
+
+    source_pref = os.getenv("MODEL_DOWNLOAD_SOURCE", "auto")
+    try:
+        decision = resolve_download_source(
+            source_pref, timeout=3.0, force_probe=force, always_probe=True
+        )
+        return {
+            "success": True,
+            "download_source": decision,
+            "error": None,
+            "timestamp": datetime.now().isoformat(),
+        }
+    except Exception as exc:
+        logger.warning(f"Model source probe failed: {exc}")
+        return {
+            "success": False,
+            "download_source": {
+                "configured": source_pref,
+                "selected": "modelscope",
+                "selected_label": "ModelScope",
+                "reason": f"探测失败: {exc}",
+                "results": [],
+            },
+            "error": str(exc),
+            "timestamp": datetime.now().isoformat(),
+        }
+
+
 @app.post("/api/v1/models/preload/start", tags=["系统信息"])
 async def start_model_preload(
     output_dir: Optional[str] = Query(None, description="模型输出目录"),
-    models: Optional[str] = Query(None, description="逗号分隔模型列表，如 mineru,sensevoice"),
+    models: Optional[str] = Query(None, description="逗号分隔模型列表，如 mineru_pipeline,sensevoice，支持 mineru/paddleocr 别名"),
     force: bool = Query(False, description="是否强制重新下载"),
+    source: Optional[str] = Query(None, description="下载源: auto | modelscope | huggingface | hf-mirror"),
     current_user: User = Depends(require_permission(Permission.QUEUE_MANAGE)),
 ):
-    """启动模型预下载任务（后台执行）。"""
+    """启动模型预下载任务（后台执行，自动测速或使用指定源）。"""
+    from utils.model_source import normalize_source
+
+    requested_source = source or os.getenv("MODEL_DOWNLOAD_SOURCE", "auto")
+    try:
+        requested_source = normalize_source(requested_source)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
     with _model_preload_lock:
         if MODEL_PRELOAD_STATE["running"]:
             raise HTTPException(status_code=409, detail="Model preload is already running")
@@ -1495,9 +1608,14 @@ async def start_model_preload(
         MODEL_PRELOAD_STATE["return_code"] = None
         MODEL_PRELOAD_STATE["error"] = None
         MODEL_PRELOAD_STATE["output_dir"] = target_dir
-        MODEL_PRELOAD_STATE["logs"] = [f"Started by {current_user.username}"]
+        MODEL_PRELOAD_STATE["source"] = requested_source
+        MODEL_PRELOAD_STATE["logs"] = [f"Started by {current_user.username} (source={requested_source})"]
 
-    thread = threading.Thread(target=_run_model_preload, args=(target_dir, models, force), daemon=True)
+    thread = threading.Thread(
+        target=_run_model_preload,
+        args=(target_dir, models, force, requested_source),
+        daemon=True,
+    )
     thread.start()
 
     return {
@@ -1506,6 +1624,7 @@ async def start_model_preload(
         "output_dir": target_dir,
         "models": models,
         "force": force,
+        "source": requested_source,
         "started_at": MODEL_PRELOAD_STATE["started_at"],
     }
 
@@ -1523,6 +1642,7 @@ async def get_model_preload_status(current_user: User = Depends(get_current_acti
             "return_code": MODEL_PRELOAD_STATE["return_code"],
             "error": MODEL_PRELOAD_STATE["error"],
             "output_dir": MODEL_PRELOAD_STATE["output_dir"],
+            "source": MODEL_PRELOAD_STATE.get("source"),
             "logs": MODEL_PRELOAD_STATE["logs"],
         }
 

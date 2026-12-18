@@ -15,6 +15,7 @@ import json
 import shutil
 import tempfile
 import time
+import os
 import urllib.request
 import urllib.error
 import re
@@ -160,6 +161,18 @@ class MinerUPipelineEngine:
             parts.append(0)
         return tuple(parts[:3])
 
+    @staticmethod
+    def _local_vlm_ready() -> bool:
+        """local 模式下检查 VLM 模型是否已预下载；远端模式按需自动下载始终视为可用。"""
+        if os.getenv("MINERU_MODEL_SOURCE", "").lower() != "local":
+            return True
+        try:
+            from utils.model_cache import get_models_offline_root, is_vlm_model_ready
+
+            return is_vlm_model_ready(get_models_offline_root() / "MinerU2.5-2509-1.2B")
+        except Exception:
+            return True
+
     def _resolve_backend(self, requested: str, server_url: Optional[str]) -> tuple:
         """
         把前端请求的 backend 映射为当前环境真正可执行的 backend。
@@ -178,6 +191,11 @@ class MinerUPipelineEngine:
             if requested in self._MINERU_V3_BACKENDS:
                 if requested.endswith("http-client") and not has_vlm_service:
                     return "pipeline", "未配置 VLM 服务，已降级为 Pipeline"
+                if requested in ("vlm-auto-engine", "hybrid-auto-engine") and not self._local_vlm_ready():
+                    return "pipeline", (
+                        "本地未预下载 VLM 模型（MinerU2.5-2509-1.2B），已降级为 Pipeline；"
+                        "可运行模型预下载 mineru_vlm 后启用 VLM/Hybrid"
+                    )
                 return requested, None
             return "pipeline", f"未知引擎 {requested}，已降级为 Pipeline"
 
@@ -278,8 +296,8 @@ class MinerUPipelineEngine:
                 from mineru.utils.model_utils import clean_memory
 
                 clean_memory()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug(f"忽略非致命异常: {exc}")
 
             # 强制 GC 与 CUDA 缓存清理
             try:
@@ -461,8 +479,8 @@ class MinerUPipelineEngine:
                     try:
                         with open(temp_json_files[0], "r", encoding="utf-8") as f:
                             json_content = json.load(f)
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.debug(f"忽略非致命异常: {exc}")
 
                 # 2. 如果 MD 为空，尝试从 JSON 恢复
                 if not content.strip() and json_content:

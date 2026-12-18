@@ -12,6 +12,7 @@ PaddleOCR-VL-VLLM 解析引擎 (Ultimate Optimized Edition)
 import os
 import gc
 import json
+import sys
 import requests
 import traceback
 from pathlib import Path
@@ -22,6 +23,16 @@ from loguru import logger
 # ==============================================================================
 # 🚨 全局环境配置 (必须在导入 paddle/paddlex 之前设置)
 # ==============================================================================
+# 0. 统一模型缓存到项目内 models-offline（PaddleX 3.4 读取 PADDLE_PDX_CACHE_HOME）
+try:
+    _backend_dir = str(Path(__file__).resolve().parent.parent)
+    if _backend_dir not in sys.path:
+        sys.path.insert(0, _backend_dir)
+    from utils.model_cache import configure_model_cache_env
+
+    configure_model_cache_env()
+except Exception as _cache_exc:
+    logger.warning(f"⚠️ Failed to configure model cache env: {_cache_exc}")
 # 1. 限制 PaddleX 内部推理并发数为 1，绝对防止高并发请求冲垮 vLLM 的 Tokenizer
 os.environ["PADDLEX_INFERENCE_PARALLEL_WORKER_NUM"] = "1"
 # 2. 禁用模型源检查，加快启动速度 (内网环境必备)
@@ -123,8 +134,7 @@ class PaddleOCRVLVLLMEngine:
                 if paddle.is_compiled_with_cuda():
                     paddle.set_device(f"gpu:{self.gpu_id}")
 
-                os.environ.setdefault("PADDLEX_HOME", "/root/.paddlex")
-
+                # PADDLE_PDX_CACHE_HOME 已由模块顶部 configure_model_cache_env() 设置到项目内
                 self._pipeline = PaddleOCRVL(
                     vl_rec_backend="vllm-server",
                     vl_rec_server_url=self.vllm_api_base,
@@ -148,8 +158,8 @@ class PaddleOCRVLVLLMEngine:
                 if paddle.device.is_compiled_with_cuda():
                     paddle.device.cuda.empty_cache()
                 gc.collect()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug(f"忽略非致命异常: {exc}")
 
     def parse(self, file_path: str, output_path: str, **kwargs) -> Dict[str, Any]:
         """
@@ -230,8 +240,8 @@ class PaddleOCRVLVLLMEngine:
                             res.save_to_img(str(page_output_dir))
                         if hasattr(res, "save_to_json"):
                             res.save_to_json(str(page_output_dir))
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.debug(f"忽略非致命异常: {exc}")
 
                     if hasattr(res, "json") and res.json:
                         json_list.append(res.json)
@@ -277,8 +287,8 @@ class PaddleOCRVLVLLMEngine:
                                 page_md = str(res.markdown)
                         elif hasattr(res, "str") and res.str:
                             page_md = str(res.str)
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.debug(f"忽略非致命异常: {exc}")
 
                     if page_md:
                         markdown_pages.append(page_md)
@@ -289,8 +299,8 @@ class PaddleOCRVLVLLMEngine:
                                 saved = list(page_output_dir.glob("*.md"))
                                 if saved:
                                     markdown_pages.append(saved[0].read_text(encoding="utf-8"))
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            logger.debug(f"忽略非致命异常: {exc}")
 
                     logger.info(f"✅ Processed Page {page_count}")
 
